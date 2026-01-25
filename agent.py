@@ -1,6 +1,8 @@
 from typing import TypedDict, Annotated, Sequence
 from langgraph.graph import StateGraph, END
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
+from tavily import TavilyClient
+import os
 import operator
 
 # Define the agent's state
@@ -57,6 +59,31 @@ Can you answer this question based on the context?"""
     
     return state
 
+def search_web(state: AgentState):
+    """Node: Search the web for information"""
+    print("\n🌐 Searching the web...")
+    
+    tavily = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
+    
+    # Search the web
+    response = tavily.search(query=state["question"], max_results=3)
+    
+    # Convert results to a format similar to our document chunks
+    web_results = []
+    for result in response['results']:
+        # Create a simple object to store web results
+        class WebResult:
+            def __init__(self, content, url):
+                self.page_content = f"{content}\n\nSource: {url}"
+        
+        web_results.append(WebResult(result['content'], result['url']))
+    
+    state["sources"] = web_results
+    state["has_answer"] = True
+    print(f"✅ Found {len(web_results)} web results")
+    
+    return state
+
 def generate_answer(state: AgentState):
     """Node: Generate answer from retrieved sources"""
     from langchain_openai import ChatOpenAI
@@ -105,25 +132,28 @@ workflow = StateGraph(AgentState)
 
 # Add nodes
 workflow.add_node("check_kb", check_knowledge_base)
+workflow.add_node("search_web", search_web)
 workflow.add_node("generate", generate_answer)
 workflow.add_node("no_answer", no_answer_node)
 
 # Set entry point
 workflow.set_entry_point("check_kb")
 
-# Add conditional edges
+# Add conditional edges from check_kb
 workflow.add_conditional_edges(
     "check_kb",
     should_generate_answer,
     {
         "generate": "generate",
-        "no_answer": "no_answer"
+        "no_answer": "search_web"  # Changed: go to web search instead of no_answer
     }
 )
 
-# Both generate and no_answer go to END
+# After web search, generate answer
+workflow.add_edge("search_web", "generate")
+
+# Generate goes to END
 workflow.add_edge("generate", END)
-workflow.add_edge("no_answer", END)
 
 # Compile the graph
 agent = workflow.compile()
