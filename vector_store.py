@@ -1,5 +1,5 @@
 from langchain_openai import OpenAIEmbeddings
-from langchain_community.vectorstores import Chroma
+from langchain_chroma import Chroma
 from document_loader import load_documents, split_documents
 from dotenv import load_dotenv
 import os

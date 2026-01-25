@@ -2,6 +2,7 @@ from typing import TypedDict, Annotated, Sequence
 from langgraph.graph import StateGraph, END
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 from tavily import TavilyClient
+from persistent_store import get_vectorstore, add_to_vectorstore
 import os
 import operator
 
@@ -12,23 +13,22 @@ class AgentState(TypedDict):
     has_answer: bool
     answer: str
     sources: list
+    needs_saving: bool
 
 def check_knowledge_base(state: AgentState):
     """Node: Check if we have the answer in our knowledge base"""
-    from vector_store import create_vector_store, search_vector_store
-    from document_loader import load_documents, split_documents
     from langchain_openai import ChatOpenAI
     from langchain_core.prompts import ChatPromptTemplate
     
     print("\n📚 Checking knowledge base...")
     
-    # Load vector store
-    docs = load_documents()
-    chunks = split_documents(docs)
-    vectorstore = create_vector_store(chunks)
+    # Use persistent vector store instead of recreating
+    vectorstore = get_vectorstore()
     
     # Search for relevant info
-    results = search_vector_store(vectorstore, state["question"], k=3)
+    results = vectorstore.similarity_search(state["question"], k=3)
+    
+    print(f"Found {len(results)} chunks")
     
     # Use LLM to determine if results are actually relevant
     llm = ChatOpenAI(model="gpt-3.5-turbo", temperature=0)
@@ -71,7 +71,6 @@ def search_web(state: AgentState):
     # Convert results to a format similar to our document chunks
     web_results = []
     for result in response['results']:
-        # Create a simple object to store web results
         class WebResult:
             def __init__(self, content, url):
                 self.page_content = f"{content}\n\nSource: {url}"
@@ -80,9 +79,39 @@ def search_web(state: AgentState):
     
     state["sources"] = web_results
     state["has_answer"] = True
+    state["needs_saving"] = True
     print(f"✅ Found {len(web_results)} web results")
     
     return state
+
+def save_web_results(state: AgentState):
+    """Node: Save web search results to knowledge base for future use"""
+    from langchain_core.documents import Document
+    
+    print("\n💾 Saving web results to knowledge base...")
+    
+    # Convert web results to documents
+    docs_to_save = []
+    for source in state["sources"]:
+        doc = Document(
+            page_content=source.page_content,
+            metadata={"source": "web_search", "question": state["question"]}
+        )
+        docs_to_save.append(doc)
+    
+    # Add to vector store
+    vectorstore = get_vectorstore()
+    add_to_vectorstore(vectorstore, docs_to_save)
+    
+    print("✅ Web results saved for future queries")
+    
+    return state
+
+def should_save_results(state: AgentState):
+    # Only save if we just did a web search
+    if state.get("needs_saving", False):
+        return "save"
+    return "end"
 
 def generate_answer(state: AgentState):
     """Node: Generate answer from retrieved sources"""
@@ -134,7 +163,7 @@ workflow = StateGraph(AgentState)
 workflow.add_node("check_kb", check_knowledge_base)
 workflow.add_node("search_web", search_web)
 workflow.add_node("generate", generate_answer)
-workflow.add_node("no_answer", no_answer_node)
+workflow.add_node("save_results", save_web_results)
 
 # Set entry point
 workflow.set_entry_point("check_kb")
@@ -145,15 +174,23 @@ workflow.add_conditional_edges(
     should_generate_answer,
     {
         "generate": "generate",
-        "no_answer": "search_web"  # Changed: go to web search instead of no_answer
+        "no_answer": "search_web"
     }
 )
 
 # After web search, generate answer
 workflow.add_edge("search_web", "generate")
 
-# Generate goes to END
-workflow.add_edge("generate", END)
+workflow.add_conditional_edges(
+    "generate",
+    should_save_results,
+    {
+        "save": "save_results",
+        "end": END
+    }
+)
+
+workflow.add_edge("save_results", END)
 
 # Compile the graph
 agent = workflow.compile()
@@ -162,7 +199,8 @@ if __name__ == "__main__":
     # Test the agent
     test_questions = [
         "What can AI do in software development?",
-        "What is quantum computing?"
+        "What is quantum computing?",
+        "Who won the FIFA World Cup in 2022?"
     ]
     
     for q in test_questions:
@@ -175,7 +213,8 @@ if __name__ == "__main__":
             "question": q,
             "has_answer": False,
             "answer": "",
-            "sources": []
+            "sources": [],
+            "needs_saving": False
         })
         
         print(f"\n✨ Final Answer: {result['answer']}")
