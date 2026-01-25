@@ -14,6 +14,7 @@ class AgentState(TypedDict):
     answer: str
     sources: list
     needs_saving: bool
+    conversation_history: list
 
 def check_knowledge_base(state: AgentState):
     """Node: Check if we have the answer in our knowledge base"""
@@ -25,7 +26,17 @@ def check_knowledge_base(state: AgentState):
     # Use persistent vector store instead of recreating
     vectorstore = get_vectorstore()
     
-    # Search for relevant info
+    # Build context-aware query
+    conversation_context = ""
+    if state.get("conversation_history") and len(state["conversation_history"]) > 0:
+        # Get last 2 exchanges for context
+        recent = state["conversation_history"][-4:]  # Last 2 Q&A pairs
+        conversation_context = "\n".join([
+            f"{'User' if i % 2 == 0 else 'Assistant'}: {msg}"
+            for i, msg in enumerate(recent)
+        ])
+    
+    # Search with current question (could enhance with context later)
     results = vectorstore.similarity_search(state["question"], k=3)
     
     print(f"Found {len(results)} chunks")
@@ -36,7 +47,10 @@ def check_knowledge_base(state: AgentState):
     context = "\n\n".join([chunk.page_content for chunk in results])
     
     relevance_prompt = ChatPromptTemplate.from_template(
-        """Given this context, can you answer the question? Respond with only 'YES' or 'NO'.
+        """Given this context and conversation history, can you answer the question? Respond with only 'YES' or 'NO'.
+
+Conversation History:
+{conversation_history}
 
 Context:
 {context}
@@ -46,7 +60,11 @@ Question: {question}
 Can you answer this question based on the context?"""
     )
     
-    messages = relevance_prompt.format_messages(context=context, question=state["question"])
+    messages = relevance_prompt.format_messages(
+        conversation_history=conversation_context if conversation_context else "None",
+        context=context,
+        question=state["question"]
+    )
     relevance_check = llm.invoke(messages)
     
     if "YES" in relevance_check.content.upper():
@@ -122,7 +140,19 @@ def generate_answer(state: AgentState):
     
     llm = ChatOpenAI(model="gpt-3.5-turbo", temperature=0)
     
-    template = """Answer the question based on the context provided.
+    # Build conversation context
+    conversation_context = ""
+    if state.get("conversation_history") and len(state["conversation_history"]) > 0:
+        recent = state["conversation_history"][-4:]
+        conversation_context = "\n".join([
+            f"{'User' if i % 2 == 0 else 'Assistant'}: {msg}"
+            for i, msg in enumerate(recent)
+        ])
+    
+    template = """Answer the question based on the context provided and conversation history.
+
+Conversation History:
+{conversation_history}
 
 Context:
 {context}
@@ -138,10 +168,21 @@ Answer with citations:"""
         for i, chunk in enumerate(state["sources"])
     ])
     
-    messages = prompt.format_messages(context=context, question=state["question"])
+    messages = prompt.format_messages(
+        conversation_history=conversation_context if conversation_context else "None",
+        context=context,
+        question=state["question"]
+    )
     response = llm.invoke(messages)
     
     state["answer"] = response.content
+    
+    # Update conversation history
+    if "conversation_history" not in state:
+        state["conversation_history"] = []
+    state["conversation_history"].append(state["question"])
+    state["conversation_history"].append(response.content)
+    
     return state
 
 def should_generate_answer(state: AgentState):
@@ -196,25 +237,44 @@ workflow.add_edge("save_results", END)
 agent = workflow.compile()
 
 if __name__ == "__main__":
-    # Test the agent
-    test_questions = [
-        "What can AI do in software development?",
-        "What is quantum computing?",
-        "Who won the FIFA World Cup in 2022?"
-    ]
+    print("🤖 Research Assistant with Memory")
+    print("Ask questions, and I'll remember the context!")
+    print("Type 'quit' to exit\n")
     
-    for q in test_questions:
-        print("\n" + "="*70)
-        print(f"Question: {q}")
-        print("="*70)
+    # Initialize conversation state
+    conversation_state = {
+        "messages": [],
+        "question": "",
+        "has_answer": False,
+        "answer": "",
+        "sources": [],
+        "needs_saving": False,
+        "conversation_history": []
+    }
+    
+    while True:
+        # Get user input
+        user_question = input("\n💬 You: ").strip()
         
-        result = agent.invoke({
-            "messages": [],
-            "question": q,
-            "has_answer": False,
-            "answer": "",
-            "sources": [],
-            "needs_saving": False
-        })
+        if user_question.lower() in ['quit', 'exit', 'q']:
+            print("\n👋 Goodbye!")
+            break
         
-        print(f"\n✨ Final Answer: {result['answer']}")
+        if not user_question:
+            continue
+        
+        # Update state with new question
+        conversation_state["question"] = user_question
+        conversation_state["has_answer"] = False
+        conversation_state["answer"] = ""
+        conversation_state["sources"] = []
+        conversation_state["needs_saving"] = False
+        
+        # Run the agent
+        result = agent.invoke(conversation_state)
+        
+        # Update conversation state
+        conversation_state = result
+        
+        # Print answer
+        print(f"\n🤖 Assistant: {result['answer']}")
